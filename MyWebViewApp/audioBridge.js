@@ -13,6 +13,7 @@ import {
 
 const TRACKS_PER_PAGE = 60;
 const DELETE_BATCH_SIZE = 400;
+const SUPPORTED_AUDIO_FILE = /\.(mp3|m4a|wav|flac|aac|ogg)$/i;
 
 function sendToWebView(webViewRef, readyRef, message) {
   if (!readyRef.current || !webViewRef.current) return;
@@ -62,6 +63,7 @@ export function useNativeAudioBridge(webViewRef) {
   const databaseWriteQueueRef = useRef(Promise.resolve());
   const trackCacheRef = useRef(new Map());
   const queueRef = useRef([]);
+  const loopModeRef = useRef('none');
   const lastLockScreenTrackRef = useRef(null);
   const playlist = useAudioPlaylist({ sources: [], loop: 'none', updateInterval: 400 });
   const playbackStatus = useAudioPlaylistStatus(playlist);
@@ -232,7 +234,9 @@ export function useNativeAudioBridge(webViewRef) {
         first: TRACKS_PER_PAGE,
         after,
       });
-      const tracks = page.assets.map((asset) => {
+      const tracks = page.assets
+        .filter((asset) => SUPPORTED_AUDIO_FILE.test(asset.filename))
+        .map((asset) => {
         const details = detailsFromName(asset.filename);
         return {
           id: 'device:' + asset.id,
@@ -264,16 +268,22 @@ export function useNativeAudioBridge(webViewRef) {
         }
       });
       staleIds.forEach((id) => trackCacheRef.current.delete(id));
-      if (queueRef.current.some((track) => staleIdSet.has(track.id))) {
+      const staleQueueIndices = queueRef.current
+        .map((track, index) => staleIdSet.has(track.id) ? index : -1)
+        .filter((index) => index >= 0);
+      if (staleQueueIndices.includes(playbackStatus.currentIndex)) {
         playlist.pause();
         playlist.clear();
-        playlist.clearLockScreenControls();
+        if (Platform.OS === 'android') playlist.clearLockScreenControls();
         queueRef.current = [];
         lastLockScreenTrackRef.current = null;
+      } else if (staleQueueIndices.length) {
+        staleQueueIndices.reverse().forEach((index) => playlist.remove(index));
+        queueRef.current = queueRef.current.filter((track) => !staleIdSet.has(track.id));
       }
     }
     send({ type: 'library-scan-complete', count });
-  }, [getDatabase, playlist, send, upsertTracks, withDatabaseWrite]);
+  }, [getDatabase, playbackStatus.currentIndex, playlist, send, upsertTracks, withDatabaseWrite]);
 
   const importAudioFiles = useCallback(async () => {
     const result = await DocumentPicker.getDocumentAsync({
@@ -289,7 +299,12 @@ export function useNativeAudioBridge(webViewRef) {
     const directory = new FileSystem.Directory(FileSystem.Paths.document, 'Stillwave', 'Audio');
     directory.create({ idempotent: true, intermediates: true });
     let count = 0;
+    let skipped = 0;
     for (const [index, asset] of result.assets.entries()) {
+      if (!SUPPORTED_AUDIO_FILE.test(asset.name)) {
+        skipped += 1;
+        continue;
+      }
       const safeName = asset.name.replace(/[^\w.-]+/g, '_');
       const target = new FileSystem.File(
         directory,
@@ -312,7 +327,7 @@ export function useNativeAudioBridge(webViewRef) {
       send({ type: 'library-page', tracks: [track] });
       count += 1;
     }
-    send({ type: 'library-import-complete', count });
+    send({ type: 'library-import-complete', count, skipped });
   }, [send, upsertTracks]);
 
   const savePlaylists = useCallback(async (playlists) => {
@@ -322,30 +337,33 @@ export function useNativeAudioBridge(webViewRef) {
       const playlistStatement = await transaction.prepareAsync(
         'INSERT INTO playlists (id, name, position) VALUES ($id, $name, $position)'
       );
-      const trackStatement = await transaction.prepareAsync(
-        'INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES ($playlistId, $trackId, $position)'
-      );
       try {
-        for (const [position, playlistData] of playlists.entries()) {
-          await playlistStatement.executeAsync({
-            $id: playlistData.id,
-            $name: playlistData.name,
-            $position: position,
-          });
-          let trackPosition = 0;
-          for (const trackId of playlistData.trackIds) {
-            if (!trackCacheRef.current.has(trackId)) continue;
-            await trackStatement.executeAsync({
-              $playlistId: playlistData.id,
-              $trackId: trackId,
-              $position: trackPosition,
+        const trackStatement = await transaction.prepareAsync(
+          'INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES ($playlistId, $trackId, $position)'
+        );
+        try {
+          for (const [position, playlistData] of playlists.entries()) {
+            await playlistStatement.executeAsync({
+              $id: playlistData.id,
+              $name: playlistData.name,
+              $position: position,
             });
-            trackPosition += 1;
+            let trackPosition = 0;
+            for (const trackId of playlistData.trackIds) {
+              if (!trackCacheRef.current.has(trackId)) continue;
+              await trackStatement.executeAsync({
+                $playlistId: playlistData.id,
+                $trackId: trackId,
+                $position: trackPosition,
+              });
+              trackPosition += 1;
+            }
           }
+        } finally {
+          await trackStatement.finalizeAsync();
         }
       } finally {
         await playlistStatement.finalizeAsync();
-        await trackStatement.finalizeAsync();
       }
     }));
   }, [getDatabase, withDatabaseWrite]);
@@ -366,23 +384,37 @@ export function useNativeAudioBridge(webViewRef) {
 
   const removeTrack = useCallback(async (trackId) => {
     const track = trackCacheRef.current.get(trackId);
-    if (track && queueRef.current.some((item) => item.id === trackId)) {
+    const queueIndex = queueRef.current.findIndex((item) => item.id === trackId);
+    if (queueIndex === playbackStatus.currentIndex && queueIndex >= 0) {
       playlist.pause();
       playlist.clear();
-      playlist.clearLockScreenControls();
+      if (Platform.OS === 'android') playlist.clearLockScreenControls();
       queueRef.current = [];
       lastLockScreenTrackRef.current = null;
-    }
-    if (track && track.source === 'imported') {
-      const file = new FileSystem.File(track.uri);
-      if (file.exists) file.delete();
+    } else if (queueIndex >= 0) {
+      playlist.remove(queueIndex);
+      queueRef.current.splice(queueIndex, 1);
     }
     const db = await getDatabase();
     await withDatabaseWrite(() => db.runAsync('DELETE FROM tracks WHERE id = ?', trackId));
     trackCacheRef.current.delete(trackId);
     send({ type: 'track-removed', id: trackId });
-  }, [getDatabase, playlist, send, withDatabaseWrite]);
+    if (track && track.source === 'imported') {
+      try {
+        const file = new FileSystem.File(track.uri);
+        if (file.exists) file.delete();
+      } catch (error) {
+        console.error('Could not remove the imported audio file.', error);
+        send({
+          type: 'bridge-error',
+          message: 'Track removed from the library, but its copied audio file could not be deleted.',
+        });
+      }
+    }
+  }, [getDatabase, playbackStatus.currentIndex, playlist, send, withDatabaseWrite]);
 
+  // Expo Audio playlists expose queue changes as imperative methods on their hook-managed player.
+  // eslint-disable-next-line react-hooks/immutability
   const playQueue = useCallback((trackIds, currentTrackId) => {
     const queue = trackIds
       .map((id) => trackCacheRef.current.get(id))
@@ -396,16 +428,18 @@ export function useNativeAudioBridge(webViewRef) {
     lastLockScreenTrackRef.current = null;
     playlist.clear();
     queue.forEach((track) => playlist.add(track.uri));
-    playlist.loop = 'none';
+    // `loop` is the Expo Audio playlist's imperative repeat control.
+    // eslint-disable-next-line react-hooks/immutability
+    playlist.loop = loopModeRef.current;
     playlist.skipTo(initialIndex);
-    playlist.setActiveForLockScreen(true, lockScreenMetadata(queue[initialIndex]), {
-      showNextTrack: true,
-      showPreviousTrack: true,
-      showSeekForward: true,
-      showSeekBackward: true,
-      seekForwardIntervalSeconds: 15,
-      seekBackwardIntervalSeconds: 15,
-    });
+    if (Platform.OS === 'android') {
+      playlist.setActiveForLockScreen(true, lockScreenMetadata(queue[initialIndex]), {
+        showNextTrack: false,
+        showPreviousTrack: false,
+        showSeekForward: false,
+        showSeekBackward: false,
+      });
+    }
     playlist.play();
   }, [playlist, send]);
 
@@ -431,7 +465,7 @@ export function useNativeAudioBridge(webViewRef) {
         ))
         .catch((error) => console.error('Could not save the audio duration.', error));
     }
-    if (track && track.id !== lastLockScreenTrackRef.current) {
+    if (Platform.OS === 'android' && track && track.id !== lastLockScreenTrackRef.current) {
       lastLockScreenTrackRef.current = track.id;
       playlist.updateLockScreenMetadata(lockScreenMetadata(track));
     }
@@ -456,9 +490,11 @@ export function useNativeAudioBridge(webViewRef) {
   ]);
 
   useEffect(() => () => {
-    playlist.clearLockScreenControls();
+    if (Platform.OS === 'android') playlist.clearLockScreenControls();
   }, [playlist]);
 
+  // Expo Audio documents imperative queue and playback controls for this playlist instance.
+  // eslint-disable-next-line react-hooks/immutability
   return useCallback(async (event) => {
     let message;
     try {
@@ -496,7 +532,15 @@ export function useNativeAudioBridge(webViewRef) {
         case 'toggle-playback':
           if (queueRef.current.length) {
             if (playbackStatus.playing) playlist.pause();
-            else playlist.play();
+            else {
+              if (
+                playbackStatus.duration > 0 &&
+                playbackStatus.currentTime >= playbackStatus.duration - 0.5
+              ) {
+                await playlist.seekTo(0);
+              }
+              playlist.play();
+            }
           }
           break;
         case 'seek':
@@ -509,7 +553,10 @@ export function useNativeAudioBridge(webViewRef) {
           playlist.previous();
           break;
         case 'set-repeat':
-          playlist.loop = message.mode === 'one' ? 'single' : message.mode === 'all' ? 'all' : 'none';
+          loopModeRef.current = message.mode === 'one' ? 'single' : message.mode === 'all' ? 'all' : 'none';
+          // `loop` is the Expo Audio playlist's imperative repeat control.
+          // eslint-disable-next-line react-hooks/immutability
+          playlist.loop = loopModeRef.current;
           break;
         case 'set-sort': {
           const db = await getDatabase();
@@ -542,6 +589,8 @@ export function useNativeAudioBridge(webViewRef) {
     importAudioFiles,
     playQueue,
     playbackStatus.playing,
+    playbackStatus.currentTime,
+    playbackStatus.duration,
     playlist,
     removeTrack,
     savePlaylists,

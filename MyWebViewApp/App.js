@@ -503,7 +503,7 @@ const myHtml = `
       color: #96928c;
       background: transparent;
     }
-    .empty-state[hidden], .playlist-manager[hidden] { display: none; }
+    .empty-state[hidden], .playlist-manager[hidden], .playlist-form[hidden] { display: none; }
     .bottom-player {
       flex: 0 0 auto;
       padding: 11px 24px max(16px, env(safe-area-inset-bottom));
@@ -1064,9 +1064,10 @@ const myHtml = `
           return;
         }
         if (message.type === 'library-import-complete') {
-          showNotice(message.count
+          const imported = message.count
             ? message.count + (message.count === 1 ? ' track imported for offline listening.' : ' tracks imported for offline listening.')
-            : 'No audio files were selected.');
+            : 'No audio files were selected.';
+          showNotice(message.skipped ? imported + ' Skipped ' + message.skipped + ' unsupported file(s).' : imported);
           return;
         }
         if (message.type === 'playback-state') {
