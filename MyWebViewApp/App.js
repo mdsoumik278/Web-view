@@ -1,6 +1,20 @@
-import React from 'react';
-import { SafeAreaView, StyleSheet, StatusBar } from 'react-native';
+import React, { useRef } from 'react';
+import { SafeAreaView, StyleSheet, StatusBar, Platform } from 'react-native';
+import { requestPermissionsAsync } from 'expo-media-library';
+import { getAssetsAsync, MediaType } from 'expo-media-library/legacy';
 import { WebView } from 'react-native-webview';
+
+const TRACKS_PER_PAGE = 60;
+
+function sendToWebView(webViewRef, message) {
+  if (!webViewRef.current) return;
+  const serializedMessage = JSON.stringify(message)
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  webViewRef.current.injectJavaScript(
+    `window.receiveNativeMessage(${JSON.stringify(serializedMessage)}); true;`
+  );
+}
 
 const myHtml = `
 <!DOCTYPE html>
@@ -273,6 +287,21 @@ const myHtml = `
       font-weight: 600;
     }
     .add-button:active { background: #ffffff0c; }
+    .scan-button {
+      border: 1px solid transparent;
+      color: #211812;
+      background: #e8a878;
+    }
+    .scan-button:active { background: #d99667; }
+    .scan-button:disabled { opacity: .65; }
+    .add-button[hidden] { display: none; }
+    .storage-hint {
+      margin: 5px 0 0;
+      color: #85837f;
+      font-size: 10px;
+      line-height: 1.5;
+      text-align: center;
+    }
     #file-input { display: none; }
     .track-list { padding: 0; margin: 0; list-style: none; }
     .track-row {
@@ -443,11 +472,16 @@ const myHtml = `
         </div>
         <ul class="track-list" id="track-list"></ul>
         <div id="empty-state" class="empty-state">Your music lives on your device. Add audio files to build a library that works anywhere, even offline.</div>
+        <button class="add-button scan-button" id="scan-library-button" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M4 19.5h16M6.5 16.5l5.5-10 5.5 10M9 12h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span id="scan-button-label">Scan device music library</span>
+        </button>
         <label class="add-button" for="file-input">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          Add music from this device
+          Browse audio files
         </label>
         <input id="file-input" type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac,.aac" multiple>
+        <p id="storage-hint" class="storage-hint">Scan Android storage for audio, or browse files on any device.</p>
         <p id="notice" class="notice" role="status" aria-live="polite"></p>
       </section>
     </main>
@@ -479,11 +513,15 @@ const myHtml = `
       const notice = document.getElementById('notice');
       const seek = document.getElementById('seek');
       const miniSeek = document.getElementById('mini-seek');
-      const records = new Map();
+      const scanButton = document.getElementById('scan-library-button');
+      const scanButtonLabel = document.getElementById('scan-button-label');
       let tracks = [];
       let currentId = null;
       let currentUrl = null;
       let isSeeking = false;
+      let isLibraryScanning = false;
+      let scanSeenIds = new Set();
+      let nativeMessageQueue = Promise.resolve();
       let shuffle = false;
       let repeat = 0;
       let noticeTimer;
@@ -631,6 +669,103 @@ const myHtml = `
         });
       }
 
+      function setScanState(scanning) {
+        isLibraryScanning = scanning;
+        scanButton.disabled = scanning;
+        scanButtonLabel.textContent = scanning ? 'Scanning device library…' : 'Scan device music library';
+      }
+
+      function clearCurrentTrack() {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+        if (currentUrl) URL.revokeObjectURL(currentUrl);
+        currentUrl = null;
+        currentId = null;
+        updateTrackLabels(null);
+        updateProgress();
+      }
+
+      async function handleNativeMessage(message) {
+        if (message.type === 'platform') {
+          if (message.platform !== 'android') {
+            scanButton.hidden = true;
+            document.getElementById('storage-hint').textContent = 'Browse audio files to import music from this device.';
+          } else {
+            document.getElementById('storage-hint').textContent = 'Scanning reads local audio files only, after you grant permission.';
+          }
+          return;
+        }
+        if (message.type === 'library-error') {
+          setScanState(false);
+          showNotice(message.message);
+          return;
+        }
+        if (message.type === 'library-scan-start') {
+          scanSeenIds = new Set();
+          setScanState(true);
+          showNotice('Scanning local audio files…');
+          return;
+        }
+        if (message.type === 'library-page') {
+          const pageTracks = message.tracks.map((item) => {
+            const existing = tracks.find((track) => track.id === item.id);
+            const details = detailsFromName(item.name);
+            return {
+              id: item.id,
+              name: item.name,
+              title: details.title,
+              artist: details.artist,
+              favorite: existing ? existing.favorite : false,
+              duration: Number(item.duration) || 0,
+              uri: item.uri
+            };
+          });
+          await Promise.all(pageTracks.map(storeTrack));
+          pageTracks.forEach((track) => {
+            scanSeenIds.add(track.id);
+            const index = tracks.findIndex((item) => item.id === track.id);
+            if (index === -1) tracks.push(track);
+            else tracks[index] = track;
+          });
+          renderList();
+          document.getElementById('track-count').textContent = tracks.length + (tracks.length === 1 ? ' track' : ' tracks');
+          document.getElementById('empty-state').hidden = tracks.length > 0;
+          return;
+        }
+        if (message.type === 'library-scan-complete') {
+          const staleTracks = tracks.filter((track) => track.id.startsWith('device:') && !scanSeenIds.has(track.id));
+          await Promise.all(staleTracks.map((track) => deleteTrack(track.id)));
+          if (staleTracks.some((track) => track.id === currentId)) clearCurrentTrack();
+          tracks = tracks.filter((track) => !track.id.startsWith('device:') || scanSeenIds.has(track.id));
+          tracks.sort((a, b) => a.name.localeCompare(b.name));
+          updateTrackLabels(currentTrack());
+          setScanState(false);
+          showNotice(message.count
+            ? message.count + (message.count === 1 ? ' local track found.' : ' local tracks found.')
+            : 'No local audio found. Browse files to add music.');
+        }
+      }
+
+      window.receiveNativeMessage = (serializedMessage) => {
+        let message;
+        try {
+          message = JSON.parse(serializedMessage);
+        } catch (error) {
+          console.error('Could not read a message from the native app.', error);
+          showNotice('Could not update the device music library.');
+          setScanState(false);
+          return;
+        }
+        nativeMessageQueue = nativeMessageQueue
+          .then(() => handleNativeMessage(message))
+          .catch((error) => {
+            console.error('Could not update the device music library.', error);
+            setScanState(false);
+            showNotice('Could not update the device music library. Please try again.');
+          });
+      };
+
       async function addFiles(files) {
         const added = [];
         try {
@@ -672,8 +807,8 @@ const myHtml = `
           if (currentId !== id) {
             if (currentUrl) URL.revokeObjectURL(currentUrl);
             currentId = id;
-            currentUrl = URL.createObjectURL(track.blob);
-            audio.src = currentUrl;
+            currentUrl = track.blob ? URL.createObjectURL(track.blob) : null;
+            audio.src = currentUrl || track.uri;
             audio.load();
             updateTrackLabels(track);
             updateProgress();
@@ -720,14 +855,7 @@ const myHtml = `
           const removed = tracks.find((track) => track.id === id);
           tracks = tracks.filter((track) => track.id !== id);
           if (currentId === id) {
-            audio.pause();
-            audio.removeAttribute('src');
-            audio.load();
-            if (currentUrl) URL.revokeObjectURL(currentUrl);
-            currentUrl = null;
-            currentId = null;
-            updateTrackLabels(null);
-            updateProgress();
+            clearCurrentTrack();
           } else {
             renderList();
             document.getElementById('track-count').textContent = tracks.length + (tracks.length === 1 ? ' track' : ' tracks');
@@ -806,6 +934,16 @@ const myHtml = `
         }
       });
       fileInput.addEventListener('change', (event) => addFiles(Array.from(event.target.files || [])));
+      scanButton.addEventListener('click', () => {
+        if (isLibraryScanning) return;
+        if (!window.ReactNativeWebView) {
+          showNotice('Device library scanning is only available in the mobile app.');
+          return;
+        }
+        setScanState(true);
+        showNotice('Requesting access to local audio…');
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'scan-library' }));
+      });
 
       function seekTo(input) {
         if (!Number.isFinite(audio.duration) || !audio.duration) return;
@@ -870,13 +1008,82 @@ const myHtml = `
 `;
 
 export default function App() {
+  const webViewRef = useRef(null);
+
+  const handleWebViewMessage = async (event) => {
+    let message;
+    try {
+      message = JSON.parse(event.nativeEvent.data);
+    } catch (error) {
+      console.error('Could not read a message from the player.', error);
+      return;
+    }
+    if (message.type !== 'scan-library') return;
+    if (Platform.OS !== 'android') {
+      sendToWebView(webViewRef, {
+        type: 'library-error',
+        message: 'Music library scanning is available on Android. Browse audio files to add music on this device.'
+      });
+      return;
+    }
+
+    try {
+      const permission = await requestPermissionsAsync(false, ['audio']);
+      if (!permission.granted) {
+        sendToWebView(webViewRef, {
+          type: 'library-error',
+          message: permission.canAskAgain
+            ? 'Allow audio access to scan the music stored on this device.'
+            : 'Audio access is disabled. Allow it in app settings, or browse audio files instead.'
+        });
+        return;
+      }
+
+      sendToWebView(webViewRef, { type: 'library-scan-start' });
+      let after;
+      let count = 0;
+      let hasNextPage = true;
+      while (hasNextPage) {
+        const page = await getAssetsAsync({
+          mediaType: MediaType.audio,
+          first: TRACKS_PER_PAGE,
+          after
+        });
+        if (page.assets.length) {
+          sendToWebView(webViewRef, {
+            type: 'library-page',
+            tracks: page.assets.map((asset) => ({
+              id: 'device:' + asset.id,
+              name: asset.filename,
+              uri: asset.uri,
+              duration: asset.duration
+            }))
+          });
+          count += page.assets.length;
+        }
+        hasNextPage = page.hasNextPage && page.assets.length > 0;
+        after = page.endCursor;
+      }
+      sendToWebView(webViewRef, { type: 'library-scan-complete', count });
+    } catch (error) {
+      console.error('Could not scan the device music library.', error);
+      sendToWebView(webViewRef, {
+        type: 'library-error',
+        message: 'Could not scan local audio. Check the storage permission and try again.'
+      });
+    }
+  };
+
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="#0b0d10" />
       <WebView
+        ref={webViewRef}
         originWhitelist={['*']}
         source={{ html: myHtml, baseUrl: 'https://offline.stillwave.app/' }}
         javaScriptEnabled={true}
+        onMessage={handleWebViewMessage}
+        onLoadEnd={() => sendToWebView(webViewRef, { type: 'platform', platform: Platform.OS })}
       />
     </SafeAreaView>
   );
