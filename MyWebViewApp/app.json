@@ -1,7 +1,7 @@
 {
   "expo": {
-    "name": "MyWebViewApp",
-    "slug": "MyWebViewApp",
+    "name": "Stillwave",
+    "slug": "stillwave",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -32,6 +32,7 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "com.mdsoumik278.stillwave",
       "permissions": [
         "android.permission.READ_MEDIA_AUDIO"
       ],

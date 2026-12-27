@@ -10,6 +10,16 @@ Expo Go can run the picker and foreground playback, but it cannot scan the devic
 
 Android device-library scanning requires the `READ_MEDIA_AUDIO` permission configured in `app.json`. Expo Go cannot add this app-specific permission, so use **Browse audio files** there instead. After changing the media-library plugin or Android permissions, rebuild and reinstall the Development Build or APK; a Metro reload or Expo Go session is not enough.
 
+## Build an installable Android APK
+
+The `apk` EAS build profile produces an installable APK. Sign in to Expo, then run:
+
+```sh
+npx eas-cli build --platform android --profile apk
+```
+
+The first build may ask to create or select an EAS project and generate Android signing credentials. The APK can be downloaded from the build page when the build finishes.
+
 To build and launch locally:
 
 1. Install the development client: `npx @expo/agent-cli install expo-dev-client`
