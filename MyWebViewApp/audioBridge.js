@@ -57,7 +57,7 @@ function lockScreenMetadata(track) {
   };
 }
 
-export function useNativeAudioBridge(webViewRef) {
+export function useNativeAudioBridge(webViewRef, isExpoGo) {
   const webViewReadyRef = useRef(false);
   const databasePromiseRef = useRef(null);
   const databaseWriteQueueRef = useRef(Promise.resolve());
@@ -209,11 +209,29 @@ export function useNativeAudioBridge(webViewRef) {
       return;
     }
 
+    if (isExpoGo) {
+      send({
+        type: 'library-error',
+        message: 'Expo Go cannot add this app\'s Android audio permission. Install a newly rebuilt Development Build or APK to scan the device library, or browse audio files to add music now.',
+      });
+      return;
+    }
+
     const db = await getDatabase();
     const oldDeviceRows = await db.getAllAsync('SELECT id FROM tracks WHERE source = ?', 'device');
     const previousIds = new Set(oldDeviceRows.map((row) => row.id));
     send({ type: 'library-scan-start' });
-    const permission = await requestPermissionsAsync(false, ['audio']);
+    let permission;
+    try {
+      permission = await requestPermissionsAsync(false, ['audio']);
+    } catch (error) {
+      console.error('Could not request Android audio permission.', error);
+      send({
+        type: 'library-error',
+        message: 'This Android build is missing the audio permission. Rebuild and reinstall the Development Build or APK after updating app.json; Expo Go cannot use this permission. You can browse audio files instead.',
+      });
+      return;
+    }
     if (!permission.granted) {
       send({
         type: 'library-error',
@@ -283,7 +301,7 @@ export function useNativeAudioBridge(webViewRef) {
       }
     }
     send({ type: 'library-scan-complete', count });
-  }, [getDatabase, playbackStatus.currentIndex, playlist, send, upsertTracks, withDatabaseWrite]);
+  }, [getDatabase, isExpoGo, playbackStatus.currentIndex, playlist, send, upsertTracks, withDatabaseWrite]);
 
   const importAudioFiles = useCallback(async () => {
     const result = await DocumentPicker.getDocumentAsync({

@@ -1,5 +1,7 @@
 import React, { useRef } from 'react';
-import { SafeAreaView, StyleSheet, StatusBar } from 'react-native';
+import { StyleSheet, StatusBar } from 'react-native';
+import Constants from 'expo-constants';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { useNativeAudioBridge } from './audioBridge';
 
@@ -1449,20 +1451,23 @@ const myHtml = `
 
 export default function App() {
   const webViewRef = useRef(null);
-  const handleWebViewMessage = useNativeAudioBridge(webViewRef);
+  const isExpoGo = Boolean(Constants.expoGoConfig);
+  const handleWebViewMessage = useNativeAudioBridge(webViewRef, isExpoGo);
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#0b0d10" />
-      <WebView
-        ref={webViewRef}
-        originWhitelist={['https://offline.stillwave.app']}
-        source={{ html: myHtml, baseUrl: 'https://offline.stillwave.app/' }}
-        allowFileAccess={true}
-        javaScriptEnabled={true}
-        onMessage={handleWebViewMessage}
-      />
-    </SafeAreaView>
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.container}>
+        <StatusBar barStyle="light-content" backgroundColor="#0b0d10" />
+        <WebView
+          ref={webViewRef}
+          originWhitelist={['https://offline.stillwave.app']}
+          source={{ html: myHtml, baseUrl: 'https://offline.stillwave.app/' }}
+          allowFileAccess={true}
+          javaScriptEnabled={true}
+          onMessage={handleWebViewMessage}
+        />
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 

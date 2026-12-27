@@ -6,7 +6,9 @@ Stillwave is an offline audio player built with an inline HTML/CSS/JS WebView an
 
 `expo-audio` is configured in `app.json` with Android background playback enabled. The bridge enables the Android media session needed by Expo Audio to keep playback alive, while hiding optional next, previous, and seek buttons. Android still owns the media notification and basic media session; Expo Audio does not support sustained Android background playback without activating it. A custom native foreground service would be needed to avoid that system media surface entirely.
 
-Expo Go can run the picker, library scan, and foreground playback, but it cannot apply the native background-service configuration. Use a development build for sustained Android background playback.
+Expo Go can run the picker and foreground playback, but it cannot scan the device library with this app's Android audio permission or apply the native background-service configuration. Use a development build for device-library scanning and sustained Android background playback.
+
+Android device-library scanning requires the `READ_MEDIA_AUDIO` permission configured in `app.json`. Expo Go cannot add this app-specific permission, so use **Browse audio files** there instead. After changing the media-library plugin or Android permissions, rebuild and reinstall the Development Build or APK; a Metro reload or Expo Go session is not enough.
 
 To build and launch locally:
 
