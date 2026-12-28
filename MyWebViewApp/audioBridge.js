@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { Platform } from 'react-native';
-import { requestPermissionsAsync } from 'expo-media-library';
-import { getAssetsAsync, MediaType } from 'expo-media-library/legacy';
-import * as DocumentPicker from 'expo-document-picker';
+import { Alert, NativeModules, Platform } from 'react-native';
+import { getPermissionsAsync, requestPermissionsAsync } from 'expo-media-library';
 import * as FileSystem from 'expo-file-system';
 import * as SQLite from 'expo-sqlite';
 import {
@@ -13,7 +11,6 @@ import {
 
 const TRACKS_PER_PAGE = 60;
 const DELETE_BATCH_SIZE = 400;
-const SUPPORTED_AUDIO_FILE = /\.(mp3|m4a|wav|flac|aac|ogg)$/i;
 
 function sendToWebView(webViewRef, readyRef, message) {
   if (!readyRef.current || !webViewRef.current) return;
@@ -39,7 +36,9 @@ function normalizeTrack(row) {
     name: row.name,
     title: row.title,
     artist: row.artist,
+    album: row.album || '',
     uri: row.uri,
+    mimeType: row.mime_type || '',
     artworkUri: row.artwork_uri || null,
     duration: Number(row.duration) || 0,
     addedAt: Number(row.added_at) || 0,
@@ -67,6 +66,8 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
   const lastLockScreenTrackRef = useRef(null);
   const playlist = useAudioPlaylist({ sources: [], loop: 'none', updateInterval: 400 });
   const playbackStatus = useAudioPlaylistStatus(playlist);
+  const playbackStatusRef = useRef(playbackStatus);
+  const playbackLoadTimeoutRef = useRef(null);
 
   const getDatabase = useCallback(() => {
     if (!databasePromiseRef.current) {
@@ -78,7 +79,9 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
             name TEXT NOT NULL,
             title TEXT NOT NULL,
             artist TEXT NOT NULL,
+            album TEXT NOT NULL DEFAULT '',
             uri TEXT NOT NULL,
+            mime_type TEXT NOT NULL DEFAULT '',
             artwork_uri TEXT,
             duration REAL NOT NULL DEFAULT 0,
             source TEXT NOT NULL,
@@ -106,6 +109,14 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
             value TEXT NOT NULL
           );
         `);
+        const columns = await db.getAllAsync('PRAGMA table_info(tracks)');
+        const columnNames = new Set(columns.map((column) => column.name));
+        if (!columnNames.has('album')) {
+          await db.execAsync("ALTER TABLE tracks ADD COLUMN album TEXT NOT NULL DEFAULT ''");
+        }
+        if (!columnNames.has('mime_type')) {
+          await db.execAsync("ALTER TABLE tracks ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''");
+        }
         return db;
       }).catch((error) => {
         databasePromiseRef.current = null;
@@ -135,13 +146,15 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
     }));
     await withDatabaseWrite(() => db.withExclusiveTransactionAsync(async (transaction) => {
       const transactionStatement = await transaction.prepareAsync(`
-          INSERT INTO tracks (id, name, title, artist, uri, artwork_uri, duration, source, added_at)
-          VALUES ($id, $name, $title, $artist, $uri, $artworkUri, $duration, $source, $addedAt)
+          INSERT INTO tracks (id, name, title, artist, album, uri, mime_type, artwork_uri, duration, source, added_at)
+          VALUES ($id, $name, $title, $artist, $album, $uri, $mimeType, $artworkUri, $duration, $source, $addedAt)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             title = excluded.title,
             artist = excluded.artist,
+            album = excluded.album,
             uri = excluded.uri,
+            mime_type = excluded.mime_type,
             artwork_uri = excluded.artwork_uri,
             duration = excluded.duration,
             source = excluded.source
@@ -153,7 +166,9 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
             $name: track.name,
             $title: track.title,
             $artist: track.artist,
+            $album: track.album || '',
             $uri: track.uri,
+            $mimeType: track.mimeType || '',
             $artworkUri: track.artworkUri || null,
             $duration: Number(track.duration) || 0,
             $source: track.source,
@@ -204,7 +219,7 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
     if (Platform.OS !== 'android') {
       send({
         type: 'library-error',
-        message: 'Automatic library scanning is available on Android. Browse audio files to add music on this device.',
+        message: 'Automatic library scanning is available on Android.',
       });
       return;
     }
@@ -212,14 +227,11 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
     if (isExpoGo) {
       send({
         type: 'library-error',
-        message: 'Expo Go cannot add this app\'s Android audio permission. Install a newly rebuilt Development Build or APK to scan the device library, or browse audio files to add music now.',
+        message: 'Install a rebuilt Development Build or APK to scan the Android device library.',
       });
       return;
     }
 
-    const db = await getDatabase();
-    const oldDeviceRows = await db.getAllAsync('SELECT id FROM tracks WHERE source = ?', 'device');
-    const previousIds = new Set(oldDeviceRows.map((row) => row.id));
     send({ type: 'library-scan-start' });
     let permission;
     try {
@@ -228,7 +240,7 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
       console.error('Could not request Android audio permission.', error);
       send({
         type: 'library-error',
-        message: 'This Android build is missing the audio permission. Rebuild and reinstall the Development Build or APK after updating app.json; Expo Go cannot use this permission. You can browse audio files instead.',
+        message: 'This Android build is missing the audio permission. Rebuild and reinstall the Development Build or APK after updating app.json.',
       });
       return;
     }
@@ -236,32 +248,43 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
       send({
         type: 'library-error',
         message: permission.canAskAgain
-          ? 'Allow audio access to scan the music stored on this device.'
-          : 'Audio access is disabled. Allow it in app settings, or browse audio files instead.',
+          ? 'Allow Music and audio access to scan the music stored on this device.'
+          : 'Music and audio access is disabled. Open Android Settings > Apps > Stillwave > Permissions and allow Music and audio.',
       });
       return;
     }
 
+    const db = await getDatabase();
+    const oldDeviceRows = await db.getAllAsync('SELECT id FROM tracks WHERE source = ?', 'device');
+    const previousIds = new Set(oldDeviceRows.map((row) => row.id));
+    const mediaStore = NativeModules.StillwaveMediaStore;
+    if (!mediaStore || typeof mediaStore.getAudioTracks !== 'function') {
+      throw new Error('The Android MediaStore bridge is not installed.');
+    }
+    const assets = await mediaStore.getAudioTracks();
+    if (!Array.isArray(assets)) {
+      throw new Error('Android MediaStore returned an invalid audio list.');
+    }
+
     const seenIds = new Set();
-    let after;
     let count = 0;
-    let hasNextPage = true;
-    while (hasNextPage) {
-      const page = await getAssetsAsync({
-        mediaType: MediaType.audio,
-        first: TRACKS_PER_PAGE,
-        after,
-      });
-      const tracks = page.assets
-        .filter((asset) => SUPPORTED_AUDIO_FILE.test(asset.filename))
-        .map((asset) => {
-        const details = detailsFromName(asset.filename);
+    for (let offset = 0; offset < assets.length; offset += TRACKS_PER_PAGE) {
+      const tracks = assets.slice(offset, offset + TRACKS_PER_PAGE).map((asset) => {
+        const details = detailsFromName(asset.name || asset.title || '');
+        const title = asset.title && asset.title.toLowerCase() !== '<unknown>'
+          ? asset.title
+          : details.title;
+        const artist = asset.artist && asset.artist.toLowerCase() !== '<unknown>'
+          ? asset.artist
+          : details.artist;
         return {
           id: 'device:' + asset.id,
-          name: asset.filename,
-          title: details.title,
-          artist: details.artist,
+          name: asset.name || title,
+          title,
+          artist,
+          album: asset.album && asset.album.toLowerCase() !== '<unknown>' ? asset.album : '',
           uri: asset.uri,
+          mimeType: asset.mimeType || '',
           artworkUri: null,
           duration: Number(asset.duration) || 0,
           source: 'device',
@@ -272,8 +295,6 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
       tracks.forEach((track) => seenIds.add(track.id));
       if (tracks.length) send({ type: 'library-page', tracks });
       count += tracks.length;
-      hasNextPage = page.hasNextPage && page.assets.length > 0;
-      after = page.endCursor;
     }
     const staleIds = Array.from(previousIds).filter((id) => !seenIds.has(id));
     if (staleIds.length) {
@@ -302,51 +323,6 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
     }
     send({ type: 'library-scan-complete', count });
   }, [getDatabase, isExpoGo, playbackStatus.currentIndex, playlist, send, upsertTracks, withDatabaseWrite]);
-
-  const importAudioFiles = useCallback(async () => {
-    const result = await DocumentPicker.getDocumentAsync({
-      type: 'audio/*',
-      copyToCacheDirectory: true,
-      multiple: true,
-    });
-    if (result.canceled) {
-      send({ type: 'library-import-complete', count: 0 });
-      return;
-    }
-
-    const directory = new FileSystem.Directory(FileSystem.Paths.document, 'Stillwave', 'Audio');
-    directory.create({ idempotent: true, intermediates: true });
-    let count = 0;
-    let skipped = 0;
-    for (const [index, asset] of result.assets.entries()) {
-      if (!SUPPORTED_AUDIO_FILE.test(asset.name)) {
-        skipped += 1;
-        continue;
-      }
-      const safeName = asset.name.replace(/[^\w.-]+/g, '_');
-      const target = new FileSystem.File(
-        directory,
-        Date.now().toString(36) + '-' + index + '-' + safeName
-      );
-      await new FileSystem.File(asset.uri).copy(target);
-      const details = detailsFromName(asset.name);
-      const track = {
-        id: 'imported:' + Date.now().toString(36) + ':' + index + ':' + Math.random().toString(36).slice(2),
-        name: asset.name,
-        title: details.title,
-        artist: details.artist,
-        uri: target.uri,
-        artworkUri: null,
-        duration: 0,
-        source: 'imported',
-        favorite: false,
-      };
-      await upsertTracks([track]);
-      send({ type: 'library-page', tracks: [track] });
-      count += 1;
-    }
-    send({ type: 'library-import-complete', count, skipped });
-  }, [send, upsertTracks]);
 
   const savePlaylists = useCallback(async (playlists) => {
     const db = await getDatabase();
@@ -431,15 +407,120 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
     }
   }, [getDatabase, playbackStatus.currentIndex, playlist, send, withDatabaseWrite]);
 
+  const clearAllData = useCallback(async () => {
+    playlist.pause();
+    playlist.clear();
+    if (Platform.OS === 'android') playlist.clearLockScreenControls();
+    queueRef.current = [];
+    lastLockScreenTrackRef.current = null;
+    const db = await getDatabase();
+    await withDatabaseWrite(() => db.withExclusiveTransactionAsync(async (transaction) => {
+      await transaction.runAsync('DELETE FROM playlists');
+      await transaction.runAsync('DELETE FROM settings');
+      await transaction.runAsync('DELETE FROM tracks');
+    }));
+    trackCacheRef.current.clear();
+
+    const audioDirectory = new FileSystem.Directory(FileSystem.Paths.document, 'Stillwave', 'Audio');
+    let warning;
+    try {
+      if (audioDirectory.exists) audioDirectory.delete();
+    } catch (error) {
+      console.error('The library was cleared, but stored audio files could not be removed.', error);
+      warning = 'Library data was cleared, but some stored audio files could not be removed.';
+    }
+    send({ type: 'library-cleared', warning });
+  }, [getDatabase, playlist, send, withDatabaseWrite]);
+
+  const requestClearAllData = useCallback(() => {
+    Alert.alert(
+      'Clear all data?',
+      'This removes your saved tracks, liked songs, playlists, and app-copied audio files.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear all data',
+          style: 'destructive',
+          onPress: () => {
+            clearAllData().catch((error) => {
+              console.error('Could not clear the saved library.', error);
+              send({
+                type: 'bridge-error',
+                message: 'Could not clear all library data. Please try again.',
+              });
+            });
+          },
+        },
+      ]
+    );
+  }, [clearAllData, send]);
+
+  const ensureTrackPlayable = useCallback(async (track) => {
+    if (Platform.OS !== 'android') return track.source !== 'device';
+    if (track.source === 'device') {
+      try {
+        const permission = await getPermissionsAsync(false, ['audio']);
+        if (!permission.granted) {
+          send({
+            type: 'playback-error',
+            message: 'Music and audio access is disabled. Tap Scan device music library to grant access again.',
+          });
+          return false;
+        }
+      } catch (error) {
+        console.error('Could not verify audio permission before playback.', error);
+        send({
+          type: 'playback-error',
+          message: 'Could not verify audio access. Scan the device music library and try again.',
+        });
+        return false;
+      }
+    }
+
+    const mediaStore = NativeModules.StillwaveMediaStore;
+    if (!mediaStore || typeof mediaStore.canReadAudioUri !== 'function') {
+      send({
+        type: 'playback-error',
+        message: 'The Android audio bridge is unavailable. Rebuild and reinstall the app.',
+      });
+      return false;
+    }
+    try {
+      const available = await mediaStore.canReadAudioUri(track.uri);
+      if (!available) {
+        send({
+          type: 'playback-error',
+          message: 'This audio file is no longer available. Rescan the device music library and try again.',
+        });
+      }
+      return Boolean(available);
+    } catch (error) {
+      console.error('Could not open the selected audio source.', error);
+      send({
+        type: 'playback-error',
+        message: 'Audio access was lost. Rescan the device music library and allow Music and audio access.',
+      });
+      return false;
+    }
+  }, [send]);
+
   // Expo Audio playlists expose queue changes as imperative methods on their hook-managed player.
   // eslint-disable-next-line react-hooks/immutability
-  const playQueue = useCallback((trackIds, currentTrackId) => {
+  const playQueue = useCallback(async (trackIds, currentTrackId) => {
     const queue = trackIds
       .map((id) => trackCacheRef.current.get(id))
       .filter((track) => track && track.uri);
     const initialIndex = queue.findIndex((track) => track.id === currentTrackId);
     if (!queue.length || initialIndex < 0) {
       send({ type: 'playback-error', message: 'This track is no longer available in the library.' });
+      return;
+    }
+    if (!await ensureTrackPlayable(queue[initialIndex])) {
+      playlist.pause();
+      playlist.clear();
+      if (Platform.OS === 'android') playlist.clearLockScreenControls();
+      queueRef.current = [];
+      lastLockScreenTrackRef.current = null;
       return;
     }
     queueRef.current = queue;
@@ -459,7 +540,41 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
       });
     }
     playlist.play();
-  }, [playlist, send]);
+  }, [ensureTrackPlayable, playlist, send]);
+
+  useEffect(() => {
+    playbackStatusRef.current = playbackStatus;
+  }, [playbackStatus]);
+
+  useEffect(() => {
+    const track = queueRef.current[playbackStatus.currentIndex];
+    if (playbackLoadTimeoutRef.current) {
+      clearTimeout(playbackLoadTimeoutRef.current);
+      playbackLoadTimeoutRef.current = null;
+    }
+    if (!track || playbackStatus.isLoaded) return undefined;
+
+    const pendingTrackId = track.id;
+    playbackLoadTimeoutRef.current = setTimeout(() => {
+      const currentStatus = playbackStatusRef.current;
+      const currentTrack = queueRef.current[currentStatus.currentIndex];
+      if (currentTrack && currentTrack.id === pendingTrackId && !currentStatus.isLoaded) {
+        playlist.pause();
+        send({
+          type: 'playback-error',
+          message: 'This audio file could not be loaded. Rescan the device library and try again.',
+        });
+      }
+      playbackLoadTimeoutRef.current = null;
+    }, 12000);
+
+    return () => {
+      if (playbackLoadTimeoutRef.current) {
+        clearTimeout(playbackLoadTimeoutRef.current);
+        playbackLoadTimeoutRef.current = null;
+      }
+    };
+  }, [playbackStatus.currentIndex, playbackStatus.isLoaded, playbackStatus.trackCount, playlist, send]);
 
   useEffect(() => {
     setAudioModeAsync({
@@ -532,8 +647,8 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
         case 'scan-library':
           await scanLibrary();
           break;
-        case 'pick-audio-files':
-          await importAudioFiles();
+        case 'clear-all-data':
+          requestClearAllData();
           break;
         case 'save-playlists':
           await savePlaylists(message.playlists);
@@ -545,12 +660,21 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
           await removeTrack(message.id);
           break;
         case 'play-queue':
-          playQueue(message.trackIds, message.currentTrackId);
+          await playQueue(message.trackIds, message.currentTrackId);
           break;
         case 'toggle-playback':
           if (queueRef.current.length) {
             if (playbackStatus.playing) playlist.pause();
             else {
+              const activeTrack = queueRef.current[playbackStatus.currentIndex];
+              if (activeTrack && !await ensureTrackPlayable(activeTrack)) {
+                playlist.pause();
+                playlist.clear();
+                if (Platform.OS === 'android') playlist.clearLockScreenControls();
+                queueRef.current = [];
+                lastLockScreenTrackRef.current = null;
+                break;
+              }
               if (
                 playbackStatus.duration > 0 &&
                 playbackStatus.currentTime >= playbackStatus.duration - 0.5
@@ -565,9 +689,27 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
           await playlist.seekTo(Number(message.seconds) || 0);
           break;
         case 'next-track':
+          if (queueRef.current[playbackStatus.currentIndex + 1] &&
+              !await ensureTrackPlayable(queueRef.current[playbackStatus.currentIndex + 1])) {
+            playlist.pause();
+            playlist.clear();
+            if (Platform.OS === 'android') playlist.clearLockScreenControls();
+            queueRef.current = [];
+            lastLockScreenTrackRef.current = null;
+            break;
+          }
           playlist.next();
           break;
         case 'previous-track':
+          if (queueRef.current[playbackStatus.currentIndex - 1] &&
+              !await ensureTrackPlayable(queueRef.current[playbackStatus.currentIndex - 1])) {
+            playlist.pause();
+            playlist.clear();
+            if (Platform.OS === 'android') playlist.clearLockScreenControls();
+            queueRef.current = [];
+            lastLockScreenTrackRef.current = null;
+            break;
+          }
           playlist.previous();
           break;
         case 'set-repeat':
@@ -590,27 +732,31 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
       }
     } catch (error) {
       console.error('Could not complete the player request.', error);
+      const isLibraryScan = message.type === 'scan-library' ||
+        (message.type === 'app-ready' && Platform.OS === 'android');
+      const isPlaybackAction = ['play-queue', 'toggle-playback', 'seek', 'next-track', 'previous-track']
+        .includes(message.type);
       send({
-        type: message.type === 'scan-library' || message.type === 'pick-audio-files'
-          ? 'library-error'
-          : 'bridge-error',
-        message: message.type === 'scan-library'
-          ? 'Could not scan local audio. Check the storage permission and try again.'
-          : message.type === 'pick-audio-files'
-            ? 'Could not import the selected audio files. Check the available storage and try again.'
-            : 'Could not save or update your player data. Please try again.',
+        type: isLibraryScan ? 'library-error' : isPlaybackAction ? 'playback-error' : 'bridge-error',
+        message: isLibraryScan
+          ? 'Could not scan local audio. Check the Music and audio permission and try again.'
+          : isPlaybackAction
+            ? 'Could not play this track. Check its availability and try again.'
+          : 'Could not save or update your player data. Please try again.',
       });
     }
   }, [
     getDatabase,
     hydrate,
-    importAudioFiles,
+    ensureTrackPlayable,
     playQueue,
+    playbackStatus.currentIndex,
     playbackStatus.playing,
     playbackStatus.currentTime,
     playbackStatus.duration,
     playlist,
     removeTrack,
+    requestClearAllData,
     savePlaylists,
     scanLibrary,
     send,

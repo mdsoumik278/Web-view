@@ -292,7 +292,16 @@ const myHtml = `
       line-height: 1.5;
       text-align: center;
     }
-    #file-input { display: none; }
+    .clear-data-button {
+      display: block;
+      margin: 7px auto 0;
+      padding: 3px 6px;
+      border: 0;
+      color: #85837f;
+      background: transparent;
+      font-size: 10px;
+    }
+    .clear-data-button:active { color: #e8a878; }
     .track-list { padding: 0; margin: 0; list-style: none; }
     .track-row {
       min-height: 61px;
@@ -652,16 +661,13 @@ const myHtml = `
           <ul class="playlist-list" id="playlist-list"></ul>
         </div>
         <ul class="track-list" id="track-list"></ul>
-        <div id="empty-state" class="empty-state">Your music lives on your device. Add audio files to build a library that works anywhere, even offline.</div>
+        <div id="empty-state" class="empty-state">Your music lives on your device. Scan your local library to listen offline.</div>
         <button class="add-button scan-button" id="scan-library-button" type="button">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M4 19.5h16M6.5 16.5l5.5-10 5.5 10M9 12h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span id="scan-button-label">Scan device music library</span>
         </button>
-        <button class="add-button" id="browse-audio-button" type="button">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          Browse audio files
-        </button>
-        <p id="storage-hint" class="storage-hint">Scan Android storage for audio, or browse files to import music.</p>
+        <p id="storage-hint" class="storage-hint">Scan your Android device to find locally stored audio.</p>
+        <button class="clear-data-button" id="clear-all-data-button" type="button">Clear all data</button>
         <p id="notice" class="notice" role="status" aria-live="polite"></p>
       </section>
     </main>
@@ -895,7 +901,7 @@ const myHtml = `
         if (activeView === 'favorites') emptyState.textContent = 'Your liked songs will appear here.';
         else if (activeView === 'playlist') emptyState.textContent = 'This playlist is empty. Add tracks from the library.';
         else if (tracks.length) emptyState.textContent = 'No music matches your search.';
-        else emptyState.textContent = 'Your music lives on your device. Add audio files to build a library that works anywhere, even offline.';
+        else emptyState.textContent = 'Your music lives on your device. Scan your local library to listen offline.';
         visible.forEach((track) => {
           const container = document.createElement('li');
           container.className = 'track-item';
@@ -1014,9 +1020,9 @@ const myHtml = `
           selectedPlaylistId = playlists.length ? playlists[0].id : null;
           if (message.platform !== 'android') {
             scanButton.hidden = true;
-            document.getElementById('storage-hint').textContent = 'Browse audio files to import music from this device.';
+            document.getElementById('storage-hint').textContent = 'Device music scanning is available on Android.';
           } else {
-            document.getElementById('storage-hint').textContent = 'Scanning reads local audio files only, after you grant permission.';
+            document.getElementById('storage-hint').textContent = 'Scan to find audio stored on this device.';
           }
           updateViewTabs();
           updateTrackLabels(trackById(currentId));
@@ -1062,14 +1068,27 @@ const myHtml = `
           setScanState(false);
           showNotice(message.count
             ? message.count + (message.count === 1 ? ' local track found.' : ' local tracks found.')
-            : 'No local audio found. Browse files to add music.');
+            : 'No local audio found.');
           return;
         }
-        if (message.type === 'library-import-complete') {
-          const imported = message.count
-            ? message.count + (message.count === 1 ? ' track imported for offline listening.' : ' tracks imported for offline listening.')
-            : 'No audio files were selected.';
-          showNotice(message.skipped ? imported + ' Skipped ' + message.skipped + ' unsupported file(s).' : imported);
+        if (message.type === 'library-cleared') {
+          tracks = [];
+          playlists = [];
+          currentId = null;
+          currentTime = 0;
+          duration = 0;
+          isPlaying = false;
+          isBuffering = false;
+          queueIds = [];
+          selectedPlaylistId = null;
+          activeView = 'library';
+          sort = 'name';
+          document.getElementById('sort-select').value = sort;
+          updateViewTabs();
+          updateTrackLabels(null);
+          updatePlayingState();
+          updateProgress();
+          showNotice(message.warning || 'All library data cleared.');
           return;
         }
         if (message.type === 'playback-state') {
@@ -1113,7 +1132,14 @@ const myHtml = `
           showNotice('Track removed from your library.');
           return;
         }
-        if (message.type === 'playback-error' || message.type === 'bridge-error') {
+        if (message.type === 'playback-error') {
+          isPlaying = false;
+          isBuffering = false;
+          updatePlayingState();
+          showNotice(message.message || 'Could not play this track.');
+          return;
+        }
+        if (message.type === 'bridge-error') {
           showNotice(message.message || 'Could not update the player.');
         }
       }
@@ -1278,9 +1304,6 @@ const myHtml = `
         const track = trackById(currentId);
         if (track) toggleFavorite(track);
       });
-      document.getElementById('browse-audio-button').addEventListener('click', () => {
-        sendNative({ type: 'pick-audio-files' });
-      });
       scanButton.addEventListener('click', () => {
         if (isLibraryScanning) return;
         if (!window.ReactNativeWebView) {
@@ -1290,6 +1313,9 @@ const myHtml = `
         setScanState(true);
         showNotice('Requesting access to local audio…');
         sendNative({ type: 'scan-library' });
+      });
+      document.getElementById('clear-all-data-button').addEventListener('click', () => {
+        sendNative({ type: 'clear-all-data' });
       });
 
       function seekTo(input) {
