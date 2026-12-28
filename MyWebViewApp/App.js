@@ -572,7 +572,7 @@ const myHtml = `
         <div class="brand-mark" aria-hidden="true">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><path d="M4 9v6M8 5v14M12 8v8M16 3v18M20 9v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </div>
-        <span class="brand-name">Stillwave</span>
+        <span class="brand-name">Z Player</span>
       </div>
       <div class="offline-pill"><span class="offline-dot"></span>Offline ready</div>
     </header>
