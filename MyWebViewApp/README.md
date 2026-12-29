@@ -8,7 +8,7 @@ Stillwave is an offline audio player built with an inline HTML/CSS/JS WebView an
 
 Expo Go cannot load this app's custom Android MediaStore bridge, scan the device library, or apply the native background-service configuration. Use a development build for device-library scanning and sustained Android background playback.
 
-Android device-library scanning requests `READ_MEDIA_AUDIO` on Android 13 and newer, and `READ_EXTERNAL_STORAGE` on older versions. The `expo-media-library` config plugin declares these permissions, and `plugins/withStillwaveMediaStore.js` registers the native MediaStore bridge during prebuild. The library, likes, playlists, and sort preference persist in SQLite until **Clear all data** is confirmed in the app.
+Android device-library scanning starts when the user taps **Scan device music library**; launching the app restores its saved library without requesting media access. Scanning requests `READ_MEDIA_AUDIO` on Android 13 and newer, and `READ_EXTERNAL_STORAGE` on older versions, and queries audio across available external media volumes. The `expo-media-library` config plugin declares these permissions, and `plugins/withStillwaveMediaStore.js` registers the native MediaStore bridge during prebuild. The library, likes, playlists, and sort preference persist in SQLite until **Clear all data** is confirmed in the app.
 
 After changing the permissions or native bridge, rebuild and reinstall the Development Build or APK; a Metro reload or Expo Go session is not enough.
 

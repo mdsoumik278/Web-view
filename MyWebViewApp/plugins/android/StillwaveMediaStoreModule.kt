@@ -23,7 +23,12 @@ class StillwaveMediaStoreModule(
   fun getAudioTracks(promise: Promise) {
     try {
       requireAudioPermission()
-      val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+      val usesVolumeNames = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+      val collection = if (usesVolumeNames) {
+        MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+      } else {
+        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+      }
       val projection = arrayOf(
         MediaStore.Audio.Media._ID,
         MediaStore.Audio.Media.DISPLAY_NAME,
@@ -32,7 +37,7 @@ class StillwaveMediaStoreModule(
         MediaStore.Audio.Media.ALBUM,
         MediaStore.Audio.Media.DURATION,
         MediaStore.Audio.Media.MIME_TYPE
-      )
+      ) + if (usesVolumeNames) arrayOf(MediaStore.MediaColumns.VOLUME_NAME) else emptyArray()
       val cursor = appContext.contentResolver.query(
         collection,
         projection,
@@ -50,20 +55,35 @@ class StillwaveMediaStoreModule(
         val albumColumn = it.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
         val durationColumn = it.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
         val mimeTypeColumn = it.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
+        val volumeColumn = if (usesVolumeNames) {
+          it.getColumnIndexOrThrow(MediaStore.MediaColumns.VOLUME_NAME)
+        } else {
+          -1
+        }
 
         while (it.moveToNext()) {
           val id = it.getLong(idColumn)
+          val volumeName = if (usesVolumeNames) {
+            it.getString(volumeColumn).orEmpty().ifBlank { MediaStore.VOLUME_EXTERNAL }
+          } else {
+            MediaStore.VOLUME_EXTERNAL
+          }
+          val itemCollection = if (usesVolumeNames) {
+            MediaStore.Audio.Media.getContentUri(volumeName)
+          } else {
+            collection
+          }
           val title = it.getString(titleColumn).orEmpty()
           val name = it.getString(nameColumn).orEmpty().ifBlank { title }
           val track = Arguments.createMap()
-          track.putString("id", id.toString())
+          track.putString("id", if (usesVolumeNames) "$volumeName:$id" else id.toString())
           track.putString("name", name)
           track.putString("title", title)
           track.putString("artist", it.getString(artistColumn).orEmpty())
           track.putString("album", it.getString(albumColumn).orEmpty())
           track.putDouble("duration", it.getLong(durationColumn).toDouble() / 1000)
           track.putString("mimeType", it.getString(mimeTypeColumn))
-          track.putString("uri", ContentUris.withAppendedId(collection, id).toString())
+          track.putString("uri", ContentUris.withAppendedId(itemCollection, id).toString())
           tracks.pushMap(track)
         }
       }

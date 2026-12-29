@@ -642,7 +642,6 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
         case 'app-ready':
           webViewReadyRef.current = true;
           await hydrate();
-          if (Platform.OS === 'android') await scanLibrary();
           break;
         case 'scan-library':
           await scanLibrary();
@@ -732,8 +731,7 @@ export function useNativeAudioBridge(webViewRef, isExpoGo) {
       }
     } catch (error) {
       console.error('Could not complete the player request.', error);
-      const isLibraryScan = message.type === 'scan-library' ||
-        (message.type === 'app-ready' && Platform.OS === 'android');
+      const isLibraryScan = message.type === 'scan-library';
       const isPlaybackAction = ['play-queue', 'toggle-playback', 'seek', 'next-track', 'previous-track']
         .includes(message.type);
       send({
